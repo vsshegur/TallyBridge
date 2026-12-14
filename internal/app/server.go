@@ -1553,12 +1553,8 @@ func (s *Server) getOutstanding(c, typ string, refresh bool) (OutstandingData, e
 		if typ == "payable" {
 			grp, id = "$$GroupSundryCreditors", "TBPayableParties"
 		}
-		b, d, _, e := s.tally.request(strings.Title(typ)+" party balances", c, partyBalancesXML(c, grp, id), 0)
-		if e == nil && !hasLedgerBalances(b) {
-			e = errors.New("Tally sent no party balances (no parties under this group yet?) — the last saved figures are kept")
-		}
+		ps, d, e := s.readOutstandingPartyBalances(c, typ, grp, id)
 		if e == nil {
-			ps := parsePartyBalances(b)
 			total := 0.0
 			for _, p := range ps {
 				if typ == "receivable" && p.DrCr == "Cr" || typ == "payable" && p.DrCr == "Dr" {
