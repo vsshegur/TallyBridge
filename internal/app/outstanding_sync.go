@@ -82,6 +82,11 @@ func outstandingLedgerName(n *xnode) string {
 // Collect ledger objects, not nested LEDGER references inside their fields.
 func outstandingLedgerObjects(n *xnode, out *[]*xnode) {
 	if n.Name == "LEDGER" {
+		// Tally may emit a scalar LEDGER reference before the actual objects.
+		// It is not a balance row; do not invent a value for it.
+		if len(n.Children) == 0 && strings.TrimSpace(n.Text) != "" {
+			return
+		}
 		*out = append(*out, n)
 		return
 	}
@@ -156,25 +161,143 @@ func verifiedOutstandingParties(b []byte) ([]OutstandingParty, error) {
 	return out, nil
 }
 
-func (s *Server) readOutstandingPartyBalances(company, typ, group, id string) ([]OutstandingParty, int64, error) {
+const nativeBillsBasis = "Tally native pending bills report"
+const ledgerBalancesBasis = "Tally ledger closing balances"
+
+// Tally's native report exports BILLFIXED identity fields followed by
+// sibling BILLCL (pending), BILLOP (original), and due-date fields.
+// Require every bill row to have its own numeric pending amount; never
+// substitute opening/original values or infer zero from an empty reply.
+func verifiedNativeOutstandingBills(b []byte) ([]BillRow, error) {
+	root, err := parseTree(b)
+	if err != nil {
+		return nil, err
+	}
+	rows := make([]BillRow, 0)
+	count := 0
+	var walk func(*xnode) error
+	walk = func(n *xnode) error {
+		for i := 0; i < len(n.Children); i++ {
+			c := n.Children[i]
+			if c.Name != "BILLFIXED" {
+				if err := walk(c); err != nil { return err }
+				continue
+			}
+			count++
+			fields := append([]*xnode(nil), c.Children...)
+			for i+1 < len(n.Children) {
+				next := n.Children[i+1]
+				switch next.Name {
+				case "BILLCL", "BILLOP", "BILLDUE", "BILLOVERDUE":
+					fields = append(fields, next)
+					i++
+				default:
+					goto collected
+				}
+			}
+		collected:
+			record := &xnode{Children: fields}
+			party := directChild(record, "BILLPARTY")
+			ref := directChild(record, "BILLREF")
+			amount := directChild(record, "BILLCL")
+			pendingFields := 0
+			for _, field := range fields {
+				if field.Name == "BILLCL" { pendingFields++ }
+			}
+			v, ok := outstandingBalanceValue(amount)
+			if party == "" || ref == "" || !ok || pendingFields != 1 {
+				return fmt.Errorf("native bill row %d has missing/ambiguous party, reference or pending amount", count)
+			}
+			if v == 0 { continue }
+			date := normISODate(directChild(record, "BILLDATE"))
+			due := normISODate(directChild(record, "BILLDUE"))
+			original, _ := outstandingBalanceValue(directChild(record, "BILLOP"))
+			rows = append(rows, BillRow{Party: party, BillNumber: ref, Date: date, DueDate: due, PendingAmount: math.Abs(v), SignedAmount: v, DrCr: balanceSide(v), OriginalAmount: math.Abs(original), InvoiceDays: invoiceDays(date)})
+		}
+		return nil
+	}
+	if err := walk(root); err != nil { return nil, err }
+	if count == 0 { return nil, errors.New("native report did not contain identifiable bills; empty report not verified") }
+	return sortedBills(rows), nil
+}
+
+func nativeOutstandingParties(bills []BillRow) []OutstandingParty {
+	type partyNet struct { name string; amount float64 }
+	nets := map[string]partyNet{}
+	for _, b := range bills {
+		key := strings.ToLower(strings.TrimSpace(b.Party))
+		p := nets[key]
+		if p.name == "" { p.name = b.Party }
+		p.amount += b.SignedAmount
+		nets[key] = p
+	}
+	out := make([]OutstandingParty, 0, len(nets))
+	for _, p := range nets {
+		net := math.Round(p.amount*100)/100
+		out = append(out, OutstandingParty{Party: p.name, Amount: math.Abs(net), DrCr: balanceSide(net)})
+	}
+	sort.Slice(out, func(i,j int) bool {
+		if out[i].Amount == out[j].Amount { return out[i].Party < out[j].Party }
+		return out[i].Amount > out[j].Amount
+	})
+	return out
+}
+
+func (s *Server) readOutstandingPartyBalances(company, typ, group, id string) ([]OutstandingParty, []BillRow, string, int64, error) {
 	label := strings.Title(typ) + " party balances"
 	b, d, _, err := s.tally.request(label, company, partyBalancesXML(company, group, id), 0)
 	if err != nil {
-		// Transport, cooldown and explicit Tally errors are not empty reports.
-		return nil, d, err
+		return nil, nil, "", d, err
 	}
 	rows, err := verifiedOutstandingParties(b)
 	if err == nil {
-		return rows, d, nil
+		return rows, nil, ledgerBalancesBasis, d, nil
 	}
 	firstErr := err
 	b, fallbackDuration, _, err := s.tally.request(label+" compatibility", company, outstandingFallbackXML(company, typ, id+"Fallback"), 0)
 	d += fallbackDuration
+	if err == nil { rows, err = verifiedOutstandingParties(b) }
 	if err == nil {
-		rows, err = verifiedOutstandingParties(b)
+		return rows, nil, ledgerBalancesBasis, d, nil
 	}
+	compatErr := err
+	if _, _, pending := s.tally.Pending(); pending {
+		return nil, nil, "", d, fmt.Errorf("outstanding balance not verified (primary: %v; compatibility: %v) — last saved figures kept", firstErr, compatErr)
+	}
+	report := "Bills Receivable"
+	if typ == "payable" { report = "Bills Payable" }
+	b, reportDuration, _, err := s.tally.request(report, company, genericReportXML(company, report), 0)
+	d += reportDuration
+	var bills []BillRow
+	if err == nil { bills, err = verifiedNativeOutstandingBills(b) }
 	if err != nil {
-		return nil, d, fmt.Errorf("outstanding balance not verified (primary: %v; compatibility: %v) — last saved figures kept", firstErr, err)
+		return nil, nil, "", d, fmt.Errorf("outstanding not verified (ledger: %v; compatibility: %v; native %s: %v) — last saved figures kept", firstErr, compatErr, report, err)
 	}
-	return rows, d, nil
+	return nativeOutstandingParties(bills), bills, nativeBillsBasis, d, nil
+}
+
+func (s *Server) savedNativeLedgerBills(company, ledger string, liveErr error) (LedgerOutstandingData, bool) {
+	var result LedgerOutstandingData
+	found := false
+	for _, kind := range []string{"receivable-party", "payable-party"} {
+		var index OutstandingData
+		at, ok := s.cache.Get(kind, company, "", &index)
+		if !ok || index.BalanceFrom != nativeBillsBasis { continue }
+		var bills []BillRow
+		net := 0.0
+		for _, bill := range index.Bills {
+			if strings.EqualFold(strings.TrimSpace(bill.Party), strings.TrimSpace(ledger)) {
+				bills = append(bills, bill)
+				net += bill.SignedAmount
+			}
+		}
+		if len(bills) == 0 { continue }
+		// Do not combine two reports for an ambiguous party identity.
+		if found { return LedgerOutstandingData{}, false }
+		found = true
+		net = math.Round(net*100)/100
+		result = LedgerOutstandingData{CommonData: CommonData{Source:"saved", Stale:true, FetchedAt:at, LiveError:liveErr.Error()}, Company:company, Ledger:ledger, Bills:sortedBills(bills), Count:len(bills), Total:math.Abs(net), DrCr:balanceSide(net), BalanceFrom:nativeBillsBasis}
+		result.ShareText = ledgerOutstandingShareText(result)
+	}
+	return result, found
 }

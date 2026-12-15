@@ -953,13 +953,19 @@ func (s *Server) getLedgerOutstanding(c, l string) (LedgerOutstandingData, error
 		}
 		err = errors.New("Tally did not return a recognized bill-wise breakup")
 	}
+	// A verified whole-company native report already contains real bill details.
+	// Use its saved snapshot if the individual ledger report cannot be read.
+	if x, ok := s.savedNativeLedgerBills(c, l, err); ok {
+		_ = s.cache.Put("ledger-outstanding-display", c, l, x, x.FetchedAt)
+		return x, nil
+	}
 	// Prefer the known party total; it may be newer than previously opened bill details.
 	for _, kind := range []string{"receivable-party", "payable-party"} {
 		var index OutstandingData
 		if at, ok := s.cache.Get(kind, c, "", &index); ok {
 			for _, party := range index.Parties {
 				if strings.EqualFold(strings.TrimSpace(party.Party), strings.TrimSpace(l)) {
-					x := LedgerOutstandingData{CommonData: CommonData{Source: "saved", Stale: true, FetchedAt: at, LiveError: err.Error()}, Company: c, Ledger: l, Total: party.Amount, DrCr: party.DrCr, SummaryOnly: true, BalanceFrom: "saved party ledger balance"}
+					x := LedgerOutstandingData{CommonData: CommonData{Source: "saved", Stale: true, FetchedAt: at, LiveError: err.Error()}, Company: c, Ledger: l, Total: party.Amount, DrCr: party.DrCr, SummaryOnly: true, BalanceFrom: firstNonBlank(index.BalanceFrom, "saved party ledger balance")}
 					x.ShareText = ledgerOutstandingShareText(x)
 					_ = s.cache.Put("ledger-outstanding-display", c, l, x, x.FetchedAt)
 					return x, nil
@@ -1553,7 +1559,7 @@ func (s *Server) getOutstanding(c, typ string, refresh bool) (OutstandingData, e
 		if typ == "payable" {
 			grp, id = "$$GroupSundryCreditors", "TBPayableParties"
 		}
-		ps, d, e := s.readOutstandingPartyBalances(c, typ, grp, id)
+		ps, bills, basis, d, e := s.readOutstandingPartyBalances(c, typ, grp, id)
 		if e == nil {
 			total := 0.0
 			for _, p := range ps {
@@ -1563,8 +1569,15 @@ func (s *Server) getOutstanding(c, typ string, refresh bool) (OutstandingData, e
 					total += p.Amount
 				}
 			}
-			x := OutstandingData{CommonData: CommonData{Live: true, Source: "live", FetchedAt: time.Now(), DurationMS: d}, Parties: ps, Total: total, Count: len(ps), Type: typ}
-			_ = s.cache.Put(kind, c, "", x, x.FetchedAt)
+			x := OutstandingData{CommonData: CommonData{Live: true, Source: "live", FetchedAt: time.Now(), DurationMS: d}, Parties: ps, Total: total, Count: len(ps), Type: typ, BalanceFrom: basis, Bills: bills}
+			// Keep the last verified ledger balance snapshot distinct from bill totals.
+			if basis == nativeBillsBasis {
+				var previous OutstandingData
+				if at, ok := s.cache.Get(kind, c, "", &previous); ok && previous.BalanceFrom != nativeBillsBasis {
+					if err := s.cache.Put(kind+"-ledger-balance", c, "", previous, at); err != nil { return OutstandingData{}, err }
+				}
+			}
+			if err := s.cache.Put(kind, c, "", x, x.FetchedAt); err != nil { return OutstandingData{}, err }
 			return x, nil
 		} else {
 			var old OutstandingData

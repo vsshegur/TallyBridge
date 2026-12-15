@@ -1,0 +1,3 @@
+# TallyBridge 2.10.3
+
+Based on the user's read-only XML diagnostic: a scalar LEDGER entry precedes named ledger objects, their closing balances can be empty, and the native Bills Receivable report returns BILLFIXED entries. Ignore scalar references, retain strict numeric validation, and fall back to the native Bills Receivable/Payable report using per-bill pending balances. Preserve the old verified ledger balance snapshot separately and label the source on Android and the phone web UI. Use saved native bill details if a per-ledger read fails. No writes to Tally. The diagnostic did not show pending amount values or the payable report; actual totals and coverage must be verified on the PC. Empty or incomplete native reports still retain saved data.

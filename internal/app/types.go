@@ -2,7 +2,7 @@ package app
 
 import "time"
 
-const Version = "2.10.2"
+const Version = "2.10.3"
 
 type Settings struct {
 	TallyURL              string   `json:"tallyUrl"`
@@ -96,6 +96,8 @@ type OutstandingParty struct {
 }
 type OutstandingData struct {
 	CommonData
+	BalanceFrom string `json:"balanceFrom,omitempty"`
+	Bills []BillRow `json:"bills,omitempty"`
 	Parties []OutstandingParty `json:"parties"`
 	Total   float64            `json:"total"`
 	Count   int                `json:"count"`

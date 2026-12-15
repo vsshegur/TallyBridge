@@ -90,3 +90,40 @@ func TestOutstandingRejectsConflictingDuplicatesAndUnknownNames(t *testing.T) {
 		}
 	}
 }
+
+func TestOutstandingNativeReportAfterObservedLedgerShape(t *testing.T) {
+	ledger := `<ENVELOPE><COLLECTION><LEDGER>reference</LEDGER><LEDGER NAME="Buyer" RESERVEDNAME=""><GUID TYPE="String">g1</GUID><PARENT TYPE="String">Sundry Debtors</PARENT><CLOSINGBALANCE TYPE="Amount"></CLOSINGBALANCE><LANGUAGENAME.LIST><NAME.LIST TYPE="String"><NAME>Buyer</NAME></NAME.LIST></LANGUAGENAME.LIST></LEDGER></COLLECTION></ENVELOPE>`
+	report := `<ENVELOPE><BILLFIXED><BILLDATE>1-Dec-2026</BILLDATE><BILLREF>INV-1</BILLREF><BILLPARTY>Buyer</BILLPARTY></BILLFIXED><BILLOP>-1800</BILLOP><BILLCL>-1250</BILLCL><BILLDUE>31-Dec-2026</BILLDUE><BILLFIXED><BILLREF>ADV</BILLREF><BILLPARTY>Buyer</BILLPARTY></BILLFIXED><BILLCL>250</BILLCL></ENVELOPE>`
+	payable := `<ENVELOPE><BILLFIXED><BILLREF>P1</BILLREF><BILLPARTY>Supplier</BILLPARTY></BILLFIXED><BILLCL>800</BILLCL></ENVELOPE>`
+	s, ts := testServerWithTally(t, func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		switch {
+		case strings.Contains(string(b), "<ID>Bills Receivable</ID>"): io.WriteString(w, report)
+		case strings.Contains(string(b), "<ID>Bills Payable</ID>"): io.WriteString(w, payable)
+		case strings.Contains(string(b), "<ID>Ledger Outstandings</ID>"): io.WriteString(w, "<ENVELOPE/>")
+		default: io.WriteString(w, ledger)
+		}
+	})
+	defer ts.Close()
+	now := time.Now()
+	if err := s.cache.Put("receivable-party","Demo","",OutstandingData{Total:9000, Count:1},now); err != nil {t.Fatal(err)}
+	for typ, want := range map[string]float64{"receivable":1000,"payable":800} {
+		x, err := s.getOutstanding("Demo",typ,true)
+		if err != nil || !x.Live || x.Total != want || x.BalanceFrom != nativeBillsBasis || len(x.Bills)==0 {t.Fatalf("%s: %+v %v",typ,x,err)}
+	}
+	var previous OutstandingData
+	if _,ok:=s.cache.Get("receivable-party-ledger-balance","Demo","",&previous);!ok||previous.Total!=9000 {t.Fatal("previous ledger snapshot lost")}
+	x,err:=s.getLedgerOutstanding("Demo","Buyer")
+	if err!=nil||x.Live||x.SummaryOnly||x.Total!=1000||x.Count!=2||x.BalanceFrom!=nativeBillsBasis {t.Fatalf("saved bill details: %+v %v",x,err)}
+}
+
+func TestNativeOutstandingRejectsIncompleteBills(t *testing.T) {
+	for _, xml := range []string{
+		`<ENVELOPE/>`,
+		`<ENVELOPE><BILLFIXED><BILLREF>A</BILLREF><BILLPARTY>Buyer</BILLPARTY></BILLFIXED><BILLOP>-900</BILLOP></ENVELOPE>`,
+		`<ENVELOPE><BILLFIXED><BILLREF>A</BILLREF><BILLPARTY>Buyer</BILLPARTY></BILLFIXED><BILLCL>-900</BILLCL><BILLFIXED><BILLREF>B</BILLREF><BILLPARTY>Buyer</BILLPARTY></BILLFIXED><BILLCL/></ENVELOPE>`,
+		`<ENVELOPE><BILLFIXED><BILLREF>A</BILLREF><BILLPARTY>Buyer</BILLPARTY><BILLCL>-900</BILLCL></BILLFIXED><BILLCL>-800</BILLCL></ENVELOPE>`,
+	} {
+		if rows,err:=verifiedNativeOutstandingBills([]byte(xml));err==nil||rows!=nil {t.Fatalf("accepted incomplete report: %+v %v",rows,err)}
+	}
+}
