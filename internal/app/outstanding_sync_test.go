@@ -64,3 +64,29 @@ func TestOutstandingUnverifiedResponseKeepsCache(t *testing.T) {
 		t.Fatalf("cache not preserved: %+v, %v",x,err)
 	}
 }
+
+func TestOutstandingNamesAndDuplicateRecords(t *testing.T) {
+	xml := `<COLLECTION>
+		<LEDGER><LANGUAGENAME.LIST><NAME.LIST><NAME>Buyer</NAME><NAME>Buyer Alias</NAME></NAME.LIST></LANGUAGENAME.LIST><CLOSINGBALANCE>-1250</CLOSINGBALANCE><GUID>buyer-guid</GUID><DETAILS><LEDGER><NAME>Not a party</NAME></LEDGER></DETAILS></LEDGER>
+		<LEDGER NAME="Buyer"><CLOSINGBALANCE>-1250</CLOSINGBALANCE><GUID>buyer-guid</GUID></LEDGER>
+		<LEDGER><TBPARTYNAME>Supplier</TBPARTYNAME><TBCLOSINGBALANCE>800</TBCLOSINGBALANCE></LEDGER>
+		<LEDGER><NAME.LIST><NAME>Settled</NAME></NAME.LIST><CLOSINGBALANCE>0</CLOSINGBALANCE></LEDGER>
+	</COLLECTION>`
+	rows, err := verifiedOutstandingParties([]byte(xml))
+	if err != nil || len(rows) != 2 || rows[0].Party != "Buyer" || rows[0].Amount != 1250 || rows[1].Party != "Supplier" || rows[1].Amount != 800 {
+		t.Fatalf("unexpected parties: %+v, %v", rows, err)
+	}
+}
+
+func TestOutstandingRejectsConflictingDuplicatesAndUnknownNames(t *testing.T) {
+	for _, xml := range []string{
+		`<COLLECTION><LEDGER NAME="A"><CLOSINGBALANCE>-100</CLOSINGBALANCE></LEDGER><LEDGER NAME="A"><CLOSINGBALANCE>-200</CLOSINGBALANCE></LEDGER></COLLECTION>`,
+		`<COLLECTION><LEDGER NAME="A"><CLOSINGBALANCE>-100</CLOSINGBALANCE><GUID>one</GUID></LEDGER><LEDGER NAME="A"><CLOSINGBALANCE>-100</CLOSINGBALANCE><GUID>two</GUID></LEDGER></COLLECTION>`,
+		`<COLLECTION><LEDGER><ADDRESS><NAME>Not a ledger name</NAME></ADDRESS><CLOSINGBALANCE>-100</CLOSINGBALANCE></LEDGER></COLLECTION>`,
+		`<COLLECTION><LEDGER NAME="A"><GUID>one</GUID><CLOSINGBALANCE>-100</CLOSINGBALANCE></LEDGER><LEDGER NAME="B"><GUID>one</GUID><CLOSINGBALANCE>-100</CLOSINGBALANCE></LEDGER></COLLECTION>`,
+	} {
+		if rows, err := verifiedOutstandingParties([]byte(xml)); err == nil || rows != nil {
+			t.Fatalf("accepted unverified reply: %+v, %v", rows, err)
+		}
+	}
+}
